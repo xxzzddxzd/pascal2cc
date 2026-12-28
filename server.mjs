@@ -44,6 +44,8 @@ const automationCache = new Map();
 const activeSlotMap = new Map();
 // key: `${apiKeyHash}|${projectId}|${modelId}|${sessionFp}` -> { lastResponseId, lastMsgCount, prefixHash }
 const responsesThreadCache = new Map();
+// Active Pascal runs/responses for clean server-side cancellation on client disconnect or bridge shutdown
+const inFlightTasks = new Set();
 
 const EXPOSED_MODELS = [
   {
@@ -1716,23 +1718,62 @@ function sleep(ms, signal) {
   });
 }
 
-async function cancelPascalRun(apiKey, workspaceId, runId) {
-  if (!runId) return;
+async function cancelPascalResponse(apiKey, projectId, responseId) {
+  if (!responseId) return false;
   try {
-    await fetch(`${PASCAL_API_ORIGIN}/api/workspace/automations`, {
+    const resp = await fetch(`${PASCAL_V1_BASE}/responses/${encodeURIComponent(responseId)}/cancel`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
+        ...(projectId ? { "X-Pascal-Project": projectId } : {}),
       },
-      body: JSON.stringify({
-        workspaceId,
-        command: { action: "cancel", id: runId },
-      }),
     });
-    log("info", "Cancelled in-flight Pascal run after client disconnect", { runId });
+    log("info", "Cancelled in-flight Pascal response", { responseId, status: resp.status });
+    return resp.ok;
   } catch (err) {
-    log("warn", "Failed to cancel Pascal run", { runId, error: err.message });
+    log("warn", "Failed to cancel Pascal response", { responseId, error: err.message });
+    return false;
+  }
+}
+
+async function cancelPascalRun(apiKey, workspaceId, runId, responseId = null, projectId = null) {
+  if (!runId && !responseId) return;
+  let resolvedResponseId = responseId;
+  if (runId) {
+    try {
+      const resp = await fetch(`${PASCAL_API_ORIGIN}/api/workspace/automations`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workspaceId,
+          command: { action: "cancel", id: runId },
+        }),
+      });
+      log("info", "Cancelled in-flight Pascal run after client disconnect", {
+        runId,
+        status: resp.status,
+      });
+    } catch (err) {
+      log("warn", "Failed to cancel Pascal run", { runId, error: err.message });
+    }
+    if (!resolvedResponseId) {
+      try {
+        const pollResp = await fetch(
+          `${PASCAL_API_ORIGIN}/api/project-runs/${encodeURIComponent(runId)}`,
+          { headers: { Authorization: `Bearer ${apiKey}` } },
+        );
+        if (pollResp.ok) {
+          const pollData = await pollResp.json().catch(() => null);
+          resolvedResponseId = pollData?.run?.responseId || pollData?.responseId || null;
+        }
+      } catch {}
+    }
+  }
+  if (resolvedResponseId) {
+    await cancelPascalResponse(apiKey, projectId, resolvedResponseId);
   }
 }
 
@@ -1791,16 +1832,36 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
   });
 
   const controller = new AbortController();
+  const taskTracker = {
+    kind: "automation",
+    apiKey,
+    workspaceId,
+    projectId,
+    runId: null,
+    responseId: null,
+    cancelled: false,
+    cancel() {
+      if (this.cancelled) return;
+      this.cancelled = true;
+      if (this.runId || this.responseId) {
+        void cancelPascalRun(this.apiKey, this.workspaceId, this.runId, this.responseId, this.projectId);
+      }
+    },
+  };
+  inFlightTasks.add(taskTracker);
   let activeRunId = null;
+  let activeResponseId = null;
   const onClientClose = () => {
     if (!res.writableEnded) {
+      log("info", "Client disconnected during Pascal automation run; cancelling upstream", {
+        runId: activeRunId,
+        responseId: activeResponseId,
+      });
       controller.abort();
-      if (activeRunId) {
-        void cancelPascalRun(apiKey, workspaceId, activeRunId);
-      }
+      taskTracker.cancel();
     }
   };
-  req.on("close", onClientClose);
+  res.on("close", onClientClose);
 
   const slotKey = `${workspaceId}|${projectId}|${kind}|${target.modelId}|${eff}`;
   const msgId = `msg_${crypto.randomBytes(12).toString("hex")}`;
@@ -1911,11 +1972,24 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
     }
 
     activeRunId = startJson?.runId || startJson?.run?.id || startJson?.id;
+    activeResponseId = startJson?.run?.responseId || startJson?.responseId || null;
+    taskTracker.runId = activeRunId;
+    taskTracker.responseId = activeResponseId;
     if (!activeRunId) {
       const err = new Error(`Pascal accepted trigger without runId: ${startText.slice(0, 300)}`);
       err.httpStatus = 502;
       err.anthropicType = "api_error";
       throw err;
+    }
+    log("info", "Pascal saved-automation run started", {
+      runId: activeRunId,
+      ...(activeResponseId ? { responseId: activeResponseId } : {}),
+      model: target.modelId,
+      slot,
+    });
+    if (controller.signal.aborted) {
+      taskTracker.cancel();
+      return null;
     }
 
     ensureStreamStarted();
@@ -1961,6 +2035,10 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
       if (pollResp.ok) {
         const pollData = await pollResp.json();
         run = pollData?.run || pollData;
+        if (run?.responseId && !activeResponseId) {
+          activeResponseId = run.responseId;
+          taskTracker.responseId = activeResponseId;
+        }
         const st = run?.status;
         if (st === "completed" || st === "failed" || st === "cancelled" || st === "waiting") {
           break;
@@ -1978,6 +2056,9 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
     }
 
     activeRunId = null;
+    activeResponseId = null;
+    taskTracker.runId = null;
+    taskTracker.responseId = null;
 
     if (!run || (run.status !== "completed" && run.status !== "waiting")) {
       const errMsg = run?.error || `Pascal run ended with status: ${run?.status || "timeout"}`;
@@ -2035,7 +2116,7 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
 
     outcome = await triggerAndPoll(initialEvent);
     if (!outcome || controller.signal.aborted) {
-      req.off("close", onClientClose);
+      res.off("close", onClientClose);
       return;
     }
 
@@ -2098,7 +2179,7 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
       parsed = parseAgentOutput(outcome.outputText, allowedToolNames);
     }
 
-    req.off("close", onClientClose);
+    res.off("close", onClientClose);
     if (controller.signal.aborted) return;
 
     const { run, resultObj, outputText } = outcome;
@@ -2192,7 +2273,7 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
     writeSse(res, "message_stop", { type: "message_stop" });
     res.end();
   } catch (err) {
-    req.off("close", onClientClose);
+    res.off("close", onClientClose);
     if (controller.signal.aborted) return;
     const status = err.httpStatus || 502;
     const errType = err.anthropicType || "api_error";
@@ -2204,6 +2285,8 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
       sendAnthropicError(res, status, errType, err.message);
     }
   } finally {
+    inFlightTasks.delete(taskTracker);
+    res.off("close", onClientClose);
     if (uploadedAsset?.id) {
       void deletePascalContextAsset(apiKey, projectId, uploadedAsset.id);
     }
@@ -2376,18 +2459,32 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
 
   const controller = new AbortController();
   let activeRespId = null;
+  const respTracker = {
+    kind: "response",
+    apiKey,
+    projectId,
+    responseId: null,
+    cancelled: false,
+    cancel() {
+      if (this.cancelled) return;
+      this.cancelled = true;
+      if (this.responseId) {
+        void cancelPascalResponse(this.apiKey, this.projectId, this.responseId);
+      }
+    },
+  };
+  inFlightTasks.add(respTracker);
   const onClose = () => {
     if (!res.writableEnded) {
+      log("info", "Client disconnected during Pascal /api/v1/responses turn; cancelling upstream", {
+        responseId: activeRespId,
+        model: target.modelId,
+      });
       controller.abort();
-      if (activeRespId) {
-        fetch(`${PASCAL_V1_BASE}/responses/${encodeURIComponent(activeRespId)}/cancel`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${apiKey}`, "X-Pascal-Project": projectId },
-        }).catch(() => {});
-      }
+      respTracker.cancel();
     }
   };
-  req.on("close", onClose);
+  res.on("close", onClose);
 
   const msgId = `msg_${crypto.randomBytes(12).toString("hex")}`;
   let streamStarted = false;
@@ -2425,6 +2522,13 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
       extraHint,
     );
 
+    log("info", "Prepared Pascal /api/v1/responses payload", {
+      model: target.modelId,
+      inputChars: inputText.length,
+      instructionsChars: instructions.length,
+      deltaMode: Boolean(prevId),
+    });
+
     const payload = {
       model: target.modelId,
       instructions,
@@ -2435,6 +2539,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     };
 
     const maxBusyRetries = 18;
+    let transient5xxRetries = 0;
     for (let busyAttempt = 0; busyAttempt <= maxBusyRetries; busyAttempt++) {
       if (controller.signal.aborted) return null;
 
@@ -2472,8 +2577,24 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
           log("warn", "Pascal project turn_in_progress; waiting to retry", {
             attempt: busyAttempt + 1,
             model: target.modelId,
+            runningResponseId: errJson?.error?.response_id || null,
           });
           await sleep(3000, controller.signal);
+          continue;
+        }
+        if (
+          (upstream.status === 500 || upstream.status === 502 || upstream.status === 503) &&
+          transient5xxRetries < 2
+        ) {
+          transient5xxRetries += 1;
+          ensureStreamStarted();
+          if (streamStarted) writeSse(res, "ping", { type: "ping" });
+          log("warn", "Transient upstream 5xx from Pascal /api/v1/responses; retrying", {
+            status: upstream.status,
+            retry: transient5xxRetries,
+            model: target.modelId,
+          });
+          await sleep(2500, controller.signal);
           continue;
         }
         const e = new Error(
@@ -2550,7 +2671,10 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
           const evType = ev?.type || "";
           if (evType === "response.created" || evType === "response.in_progress") {
             const rid = ev?.response?.id;
-            if (rid) activeRespId = rid;
+            if (rid) {
+              activeRespId = rid;
+              respTracker.responseId = rid;
+            }
           } else if (evType === "response.reasoning_summary_text.delta" || evType === "response.reasoning.delta") {
             const delta = typeof ev?.delta === "string" ? ev.delta : "";
             if (delta) {
@@ -2640,6 +2764,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
       const reasoningText = extractReasoningFromResponse(finalResponse) || streamedThinking;
       const respId = finalResponse?.id || activeRespId || msgId;
       activeRespId = null;
+      respTracker.responseId = null;
 
       if (allowLiveChatStream) {
         if (liveIdx === 0 && outputText) {
@@ -2691,7 +2816,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     }
 
     if (!outcome || controller.signal.aborted) {
-      req.off("close", onClose);
+      res.off("close", onClose);
       return;
     }
 
@@ -2722,7 +2847,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
       }
     }
 
-    req.off("close", onClose);
+    res.off("close", onClose);
     if (controller.signal.aborted) return;
 
     // Cache thread state for delta continuation on next turn
@@ -2841,7 +2966,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     writeSse(res, "message_stop", { type: "message_stop" });
     res.end();
   } catch (err) {
-    req.off("close", onClose);
+    res.off("close", onClose);
     if (controller.signal.aborted) return;
     const status = err.httpStatus || 502;
     const errType = err.anthropicType || "api_error";
@@ -2852,6 +2977,9 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     } else {
       sendAnthropicError(res, status, errType, err.message);
     }
+  } finally {
+    inFlightTasks.delete(respTracker);
+    res.off("close", onClose);
   }
 }
 
@@ -2969,3 +3097,19 @@ server.listen(PORT, HOST, () => {
     maxContextChars: MAX_CONTEXT_CHARS,
   });
 });
+
+let shuttingDown = false;
+async function gracefulShutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log("info", `Received ${sig}; cancelling ${inFlightTasks.size} in-flight Pascal task(s)`);
+  for (const task of [...inFlightTasks]) {
+    try {
+      task.cancel();
+    } catch {}
+  }
+  await sleep(600).catch(() => {});
+  process.exit(0);
+}
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
