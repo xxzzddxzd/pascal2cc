@@ -266,13 +266,13 @@ for (const m of [
   "claude-fable-5-2",
   "claude-haiku-5-5",
 ]) {
-  cfg.modelSettings[m] = { ...(cfg.modelSettings[m] || {}), autoCompactWindow: 1000000 };
+  cfg.modelSettings[m] = { ...(cfg.modelSettings[m] || {}), autoCompactWindow: 300000 };
 }
 cfg.env = {
   ...(cfg.env || {}),
   CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1000000",
   CLAUDE_CODE_MAX_OUTPUT_TOKENS: "128000",
-  CLAUDE_CODE_AUTO_COMPACT_WINDOW: "1000000",
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW: "300000",
 };
 fs.writeFileSync(settingsPath, JSON.stringify(cfg, null, 2) + "\n");
 NODE

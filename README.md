@@ -107,6 +107,8 @@ curl -N -X POST http://127.0.0.1:18765/v1/messages \
 | `PASCAL_PROJECT_ID` | 自动探测 | 无工作区时的默认回退 Pascal 项目 ID |
 | `PASCAL_AUTO_PROJECT_PER_WORKSPACE` | `1` | 根据 Claude Code 当前工作区目录自动查找/创建对应私有 Pascal 项目（如 `cc:项目名`），隔离不同项目的会话与并发锁（设为 `0` 统一使用默认项目） |
 | `PASCAL_AUTO_PROJECT_PREFIX` | `cc:` | 自动创建的 Pascal 项目名称前缀 |
+| `PASCAL_ROTATE_PROJECT_ON_COMPACT` | `1` | 检测到 Claude Code `/compact` 或高 token 项目开启新会话时，自动轮换到 `cc:项目名-r2/-r3` 新线程（设为 `0` 关闭） |
+| `PASCAL_ROTATE_PROJECT_TOKENS` | `260000` | 同一项目开启新会话时触发自动轮换新线程的输入 token 阈值（设为 `0` 仅在 `/compact` 时轮换） |
 | `PASCAL_MAX_CREDITS` | `300` | 单次运行最大积分上限 |
 | `PASCAL_ARCHITECT_PRO_MAX_CREDITS` | 空（不设上限） | `architect-pro` 专用单次积分上限（留空以避免最坏情况预检直接返回 `incomplete`） |
 | `PASCAL_MAX_DURATION_SEC` | `600` | 单次运行超时时间（秒） |

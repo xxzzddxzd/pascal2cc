@@ -33,6 +33,10 @@
     <string>2800000</string>
     <key>PASCAL_AUTO_PROJECT_PER_WORKSPACE</key>
     <string>1</string>
+    <key>PASCAL_ROTATE_PROJECT_ON_COMPACT</key>
+    <string>1</string>
+    <key>PASCAL_ROTATE_PROJECT_TOKENS</key>
+    <string>260000</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

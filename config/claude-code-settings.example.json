@@ -1,27 +1,27 @@
 {
   "modelSettings": {
     "claude-opus-5-6": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     },
     "claude-opus-5-6-architect-pro": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     },
     "claude-opus-5-6-architect-high": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     },
     "claude-sonnet-5-6": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     },
     "claude-fable-5-2": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     },
     "claude-haiku-5-5": {
-      "autoCompactWindow": 1000000
+      "autoCompactWindow": 300000
     }
   },
   "env": {
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1000000",
     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "128000",
-    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "300000"
   }
 }

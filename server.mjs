@@ -34,6 +34,8 @@ const MAX_CONTEXT_CHARS = Math.max(32000, Number(process.env.PASCAL_MAX_CONTEXT_
 const FULL_RECENT_TOOL_TURNS = Math.max(1, Number(process.env.PASCAL_FULL_RECENT_TOOL_TURNS || "3"));
 const AUTO_PROJECT_PER_WORKSPACE = process.env.PASCAL_AUTO_PROJECT_PER_WORKSPACE !== "0";
 const AUTO_PROJECT_PREFIX = (process.env.PASCAL_AUTO_PROJECT_PREFIX || "cc:").trim();
+const ROTATE_PROJECT_ON_COMPACT = process.env.PASCAL_ROTATE_PROJECT_ON_COMPACT !== "0";
+const ROTATE_PROJECT_TOKENS = Math.max(0, Number(process.env.PASCAL_ROTATE_PROJECT_TOKENS || "260000"));
 const ASSET_CHUNK_CHARS = 64000;
 const POLL_INTERVAL_MS = 700;
 
@@ -46,10 +48,16 @@ const automationCache = new Map();
 const activeSlotMap = new Map();
 // key: `${apiKeyHash}|${projectId}|${modelId}|${sessionFp}` -> { lastResponseId, lastMsgCount, prefixHash }
 const responsesThreadCache = new Map();
-// key: `${apiKeyHash}|${workspacePath}` -> { projectId, projectName, workspaceId }
+// key: `${apiKeyHash}|${workspacePath}` -> { projectId, projectName, baseProjectName, generation, workspaceId, workspacePath }
 const workspaceProjectCache = new Map();
-// key: `${apiKeyHash}|${projectName}` -> Promise<{ projectId, workspaceId, projectName }>
+// key: `${apiKeyHash}|${baseProjectName}` -> Promise<entry>
 const workspaceProjectInFlight = new Map();
+// key: projectId -> { turns: number, lastInputTokens: number, sessionFps: Set<string> }
+const projectStatsMap = new Map();
+// key: `${apiKeyHash}|${workspacePath}|${firstMsgFp}` -> entry
+const sessionProjectPinMap = new Map();
+// key: `${apiKeyHash}|rotate|${workspacePath}|${firstMsgFp}` -> Promise<entry>
+const projectRotationInFlight = new Map();
 // Active Pascal runs/responses for clean server-side cancellation on client disconnect or bridge shutdown
 const inFlightTasks = new Set();
 
@@ -442,6 +450,67 @@ async function createPascalProject(apiKey, projectName) {
   return projectId;
 }
 
+function parseProjectGeneration(sceneName, baseProjectName) {
+  if (typeof sceneName !== "string" || !baseProjectName) return 0;
+  const trimmed = sceneName.trim();
+  if (trimmed === baseProjectName) return 1;
+  if (!trimmed.startsWith(`${baseProjectName}-r`)) return 0;
+  const suffix = trimmed.slice(baseProjectName.length + 2);
+  if (!/^\d+$/.test(suffix)) return 0;
+  const n = Number(suffix);
+  return Number.isSafeInteger(n) && n >= 2 ? n : 0;
+}
+
+function findLatestGenerationScene(scenes, baseProjectName) {
+  let best = null;
+  for (const s of scenes) {
+    const gen = parseProjectGeneration(s?.name, baseProjectName);
+    if (gen >= 1 && (!best || gen > best.generation)) {
+      best = { scene: s, generation: gen, projectName: s.name.trim() };
+    }
+  }
+  return best;
+}
+
+function isCompactedContinuation(chatMsgs) {
+  if (!Array.isArray(chatMsgs) || chatMsgs.length === 0) return false;
+  const first = chatMsgs[0];
+  if (!first || first.role !== "user") return false;
+  const text = extractTextFromContent(first.content);
+  return (
+    /This session is being continued from a previous conversation that ran out of context/i.test(text) ||
+    /The summary below covers the earlier portion of the conversation/i.test(text)
+  );
+}
+
+function isCompactionSummaryRequest(chatMsgs) {
+  if (!Array.isArray(chatMsgs) || chatMsgs.length === 0) return false;
+  const last = chatMsgs[chatMsgs.length - 1];
+  if (!last || last.role !== "user") return false;
+  const text = extractTextFromContent(last.content);
+  return /Your task is to create a detailed summary of the conversation so far/i.test(text);
+}
+
+function recordProjectTurnStats(projectId, firstMsgFp, inputTokens) {
+  if (!projectId) return;
+  let stats = projectStatsMap.get(projectId);
+  if (!stats) {
+    stats = { turns: 0, lastInputTokens: 0, sessionFps: new Set() };
+    projectStatsMap.set(projectId, stats);
+  }
+  stats.turns += 1;
+  if (Number.isFinite(inputTokens) && inputTokens > 0) {
+    stats.lastInputTokens = inputTokens;
+  }
+  if (firstMsgFp) {
+    stats.sessionFps.add(firstMsgFp);
+    if (stats.sessionFps.size > 64) {
+      const oldest = stats.sessionFps.values().next().value;
+      stats.sessionFps.delete(oldest);
+    }
+  }
+}
+
 function evictProjectFromWorkspaceCache(projectId) {
   if (!projectId) return;
   for (const [k, v] of workspaceProjectCache.entries()) {
@@ -449,6 +518,76 @@ function evictProjectFromWorkspaceCache(projectId) {
       workspaceProjectCache.delete(k);
     }
   }
+  for (const [k, v] of sessionProjectPinMap.entries()) {
+    if (v?.projectId === projectId) {
+      sessionProjectPinMap.delete(k);
+    }
+  }
+  projectStatsMap.delete(projectId);
+}
+
+async function rotateWorkspaceProject(apiKey, apiKeyHash, currentEntry, firstMsgFp, reason) {
+  const rotKey = `${apiKeyHash}|rotate|${currentEntry.workspacePath}|${firstMsgFp}`;
+  let pending = projectRotationInFlight.get(rotKey);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const scenes = await listPascalScenes(apiKey);
+        const latest = findLatestGenerationScene(scenes, currentEntry.baseProjectName);
+        const nextGen = Math.max(currentEntry.generation || 1, latest?.generation || 1) + 1;
+        const nextName = `${currentEntry.baseProjectName}-r${nextGen}`.slice(0, 180);
+
+        let newProjectId = await createPascalProject(apiKey, nextName);
+        let resolvedWs = currentEntry.workspaceId || cachedWorkspaceId;
+        if (!newProjectId || !resolvedWs) {
+          const refreshed = await listPascalScenes(apiKey);
+          const created = refreshed.find(
+            (s) =>
+              (newProjectId && (s.id || s.projectId) === newProjectId) ||
+              (typeof s?.name === "string" && s.name.trim() === nextName),
+          );
+          if (!newProjectId && created) newProjectId = created.id || created.projectId || "";
+          if (!resolvedWs) resolvedWs = extractWorkspaceIdFromScene(created || refreshed[0]);
+          if (resolvedWs && !cachedWorkspaceId) cachedWorkspaceId = resolvedWs;
+        }
+        if (!newProjectId) {
+          throw new Error(`create_project returned no projectId for ${nextName}`);
+        }
+
+        const nextEntry = {
+          projectId: newProjectId,
+          projectName: nextName,
+          baseProjectName: currentEntry.baseProjectName,
+          generation: nextGen,
+          workspaceId: resolvedWs,
+          workspacePath: currentEntry.workspacePath,
+          isExplicitHeader: false,
+        };
+        const wsCacheKey = `${apiKeyHash}|${currentEntry.workspacePath}`;
+        workspaceProjectCache.set(wsCacheKey, nextEntry);
+        log("info", "Rotated Pascal project to fresh thread", {
+          reason,
+          oldProjectId: currentEntry.projectId,
+          oldProjectName: currentEntry.projectName,
+          newProjectId,
+          newProjectName: nextName,
+          generation: nextGen,
+        });
+        return nextEntry;
+      } catch (err) {
+        log("warn", "Failed to rotate Pascal project; keeping current project", {
+          reason,
+          projectName: currentEntry.projectName,
+          error: err.message,
+        });
+        return currentEntry;
+      }
+    })().finally(() => {
+      projectRotationInFlight.delete(rotKey);
+    });
+    projectRotationInFlight.set(rotKey, pending);
+  }
+  return pending;
 }
 
 async function resolveProjectAndWorkspace(req, apiKey, body = null) {
@@ -468,7 +607,15 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
     if (!workspaceId) {
       throw new Error("Could not resolve Pascal workspaceId; pass X-Pascal-Workspace or create a project first.");
     }
-    return { projectId: hdrProject, workspaceId, projectName: null };
+    return {
+      projectId: hdrProject,
+      workspaceId,
+      projectName: null,
+      baseProjectName: null,
+      workspacePath: null,
+      generation: 1,
+      isExplicitHeader: true,
+    };
   }
 
   // 2. Automatic per-CC-workspace Pascal project lookup/creation
@@ -480,9 +627,9 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
       const cached = workspaceProjectCache.get(wsCacheKey);
       if (cached?.projectId && (workspaceId || cached.workspaceId)) {
         return {
-          projectId: cached.projectId,
+          ...cached,
           workspaceId: workspaceId || cached.workspaceId,
-          projectName: cached.projectName,
+          isExplicitHeader: false,
         };
       }
 
@@ -497,19 +644,27 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
           let resolvedWs = workspaceId || extractWorkspaceIdFromScene(scenes[0]);
           if (resolvedWs && !cachedWorkspaceId) cachedWorkspaceId = resolvedWs;
 
-          const existing = scenes.find(
-            (s) => typeof s?.name === "string" && s.name.trim() === wsInfo.projectName,
-          );
-          if (existing) {
+          const latestExisting = findLatestGenerationScene(scenes, wsInfo.projectName);
+          if (latestExisting?.scene) {
+            const existing = latestExisting.scene;
             const pid = existing.id || existing.projectId || "";
             const ws = resolvedWs || extractWorkspaceIdFromScene(existing);
             if (ws && !cachedWorkspaceId) cachedWorkspaceId = ws;
             if (pid) {
               log("info", "Matched existing Pascal project for CC workspace", {
-                projectName: wsInfo.projectName,
+                projectName: latestExisting.projectName,
                 projectId: pid,
+                generation: latestExisting.generation,
               });
-              const entry = { projectId: pid, projectName: wsInfo.projectName, workspaceId: ws };
+              const entry = {
+                projectId: pid,
+                projectName: latestExisting.projectName,
+                baseProjectName: wsInfo.projectName,
+                generation: latestExisting.generation,
+                workspaceId: ws,
+                workspacePath: wsInfo.workspacePath,
+                isExplicitHeader: false,
+              };
               workspaceProjectCache.set(wsCacheKey, entry);
               return entry;
             }
@@ -536,7 +691,11 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
               const entry = {
                 projectId: newProjectId,
                 projectName: wsInfo.projectName,
+                baseProjectName: wsInfo.projectName,
+                generation: 1,
                 workspaceId: resolvedWs,
+                workspacePath: wsInfo.workspacePath,
+                isExplicitHeader: false,
               };
               workspaceProjectCache.set(wsCacheKey, entry);
               return entry;
@@ -558,9 +717,9 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
       if (resolved?.projectId && (workspaceId || resolved.workspaceId)) {
         workspaceProjectCache.set(wsCacheKey, resolved);
         return {
-          projectId: resolved.projectId,
+          ...resolved,
           workspaceId: workspaceId || resolved.workspaceId,
-          projectName: resolved.projectName,
+          isExplicitHeader: false,
         };
       }
     }
@@ -569,7 +728,15 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
   // 3. Default project fallback (for non-workspace chats or connectivity probes)
   let projectId = cachedProjectId;
   if (projectId && workspaceId) {
-    return { projectId, workspaceId, projectName: null };
+    return {
+      projectId,
+      workspaceId,
+      projectName: null,
+      baseProjectName: null,
+      workspacePath: null,
+      generation: 1,
+      isExplicitHeader: false,
+    };
   }
 
   const scenes = await listPascalScenes(apiKey);
@@ -585,7 +752,15 @@ async function resolveProjectAndWorkspace(req, apiKey, body = null) {
   if (!projectId || !workspaceId) {
     throw new Error("Could not resolve Pascal projectId/workspaceId; create a project at https://editor.pascal.app first.");
   }
-  return { projectId, workspaceId, projectName: null };
+  return {
+    projectId,
+    workspaceId,
+    projectName: null,
+    baseProjectName: null,
+    workspacePath: null,
+    generation: 1,
+    isExplicitHeader: false,
+  };
 }
 
 function readJsonBody(req) {
@@ -2709,9 +2884,9 @@ function buildResponsesInputSlice(chatMsgs, startIdx, hasTools, toolMetaMap, lat
 }
 
 async function handleArchitectResponses(req, res, body, apiKey, requestedModel, target) {
-  let projectId, projectName;
+  let resolvedProj;
   try {
-    ({ projectId, projectName } = await resolveProjectAndWorkspace(req, apiKey, body));
+    resolvedProj = await resolveProjectAndWorkspace(req, apiKey, body);
   } catch (err) {
     return sendAnthropicError(res, 400, "invalid_request_error", err.message);
   }
@@ -2736,11 +2911,59 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
   const earliestUserGoal = extractEarliestUserGoal(chatMsgs);
   const instructions = buildResponsesInstructions(body, wsContext);
 
-  // Detect whether this turn extends our cached Pascal Responses API thread via previous_response_id
   const apiKeyHash = sha256(apiKey);
   const firstMsgFp = sha256(
     chatMsgs[0] ? extractTextFromContent(chatMsgs[0].content).slice(0, 600) : "empty",
   );
+
+  // Rotate to a fresh Pascal project generation (-r2, -r3, ...) when Claude Code compacts
+  // or opens a new session on a workspace project whose server-side thread is already large.
+  if (
+    ROTATE_PROJECT_ON_COMPACT &&
+    AUTO_PROJECT_PER_WORKSPACE &&
+    !resolvedProj.isExplicitHeader &&
+    resolvedProj.workspacePath &&
+    resolvedProj.baseProjectName
+  ) {
+    const pinKey = `${apiKeyHash}|${resolvedProj.workspacePath}|${firstMsgFp}`;
+    const pinned = sessionProjectPinMap.get(pinKey);
+    if (pinned?.projectId) {
+      resolvedProj = pinned;
+    } else if (!isCompactionSummaryRequest(chatMsgs)) {
+      const stats = projectStatsMap.get(resolvedProj.projectId);
+      const compacted = isCompactedContinuation(chatMsgs);
+      const shouldRotateOnCompact =
+        compacted &&
+        ((stats?.turns || 0) > 0 || (ROTATE_PROJECT_TOKENS > 0 && (stats?.lastInputTokens || 0) >= ROTATE_PROJECT_TOKENS));
+      const shouldRotateNewSession =
+        !compacted &&
+        ROTATE_PROJECT_TOKENS > 0 &&
+        chatMsgs.length <= 2 &&
+        stats &&
+        !stats.sessionFps.has(firstMsgFp) &&
+        stats.lastInputTokens >= ROTATE_PROJECT_TOKENS;
+
+      if (shouldRotateOnCompact || shouldRotateNewSession) {
+        resolvedProj = await rotateWorkspaceProject(
+          apiKey,
+          apiKeyHash,
+          resolvedProj,
+          firstMsgFp,
+          shouldRotateOnCompact ? "cc_compaction" : "new_session_over_token_threshold",
+        );
+      }
+      sessionProjectPinMap.set(pinKey, resolvedProj);
+      if (sessionProjectPinMap.size > 128) {
+        const oldestKey = sessionProjectPinMap.keys().next().value;
+        sessionProjectPinMap.delete(oldestKey);
+      }
+    }
+  }
+
+  const projectId = resolvedProj.projectId;
+  const projectName = resolvedProj.projectName;
+
+  // Detect whether this turn extends our cached Pascal Responses API thread via previous_response_id
   const threadKey = `${apiKeyHash}|${projectId}|${target.modelId}|${firstMsgFp}`;
   const cachedThread = responsesThreadCache.get(threadKey);
 
@@ -3207,6 +3430,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     const inputTokens = usage.input_tokens ?? 0;
     const outputTokens = usage.output_tokens ?? Math.max(1, Math.ceil((outcome.outputText || "").length / 4));
     const cachedTokens = usage.input_tokens_details?.cached_tokens ?? 0;
+    recordProjectTurnStats(projectId, firstMsgFp, inputTokens);
 
     const finalBlocks = [];
     if (outcome.reasoningText) {
@@ -3387,6 +3611,8 @@ const server = http.createServer(async (req, res) => {
       projectId: cachedProjectId || null,
       autoProjectPerWorkspace: AUTO_PROJECT_PER_WORKSPACE,
       autoProjectPrefix: AUTO_PROJECT_PREFIX,
+      rotateProjectOnCompact: ROTATE_PROJECT_ON_COMPACT,
+      rotateProjectTokens: ROTATE_PROJECT_TOKENS,
       workspaceProjects: mapped,
       maxSlots: MAX_AUTOMATION_SLOTS,
       maxCredits: DEFAULT_MAX_CREDITS,
