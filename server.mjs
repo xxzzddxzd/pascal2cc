@@ -2913,7 +2913,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
 
   const apiKeyHash = sha256(apiKey);
   const firstMsgFp = sha256(
-    chatMsgs[0] ? extractTextFromContent(chatMsgs[0].content).slice(0, 600) : "empty",
+    chatMsgs[0] ? extractTextFromContent(chatMsgs[0].content) : "empty",
   );
 
   // Rotate to a fresh Pascal project generation (-r2, -r3, ...) when Claude Code compacts
