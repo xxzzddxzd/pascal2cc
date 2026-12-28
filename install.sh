@@ -6,8 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PASCAL_API_KEY="${PASCAL_API_KEY:-}"
 PASCAL_WORKSPACE_ID="${PASCAL_WORKSPACE_ID:-}"
 PASCAL_PROJECT_ID="${PASCAL_PROJECT_ID:-}"
-PASCAL_MAX_CREDITS="${PASCAL_MAX_CREDITS:-30}"
-PASCAL_MAX_DURATION_SEC="${PASCAL_MAX_DURATION_SEC:-300}"
+PASCAL_MAX_CREDITS="${PASCAL_MAX_CREDITS:-200}"
+PASCAL_MAX_DURATION_SEC="${PASCAL_MAX_DURATION_SEC:-600}"
 BRIDGE_HOST="${BRIDGE_HOST:-127.0.0.1}"
 BRIDGE_PORT="${BRIDGE_PORT:-18765}"
 RESTART_CLAUDE="1"
@@ -22,7 +22,7 @@ Options:
   --workspace-id <id>       Optional Pascal workspaceId (personal:... or organization:...)
   --project-id <id>         Optional Pascal projectId (auto-detected if omitted)
   --port <port>             Local bridge port (default: 18765)
-  --max-credits <num>       Max credits per Pascal run (default: 30)
+  --max-credits <num>       Max credits per Pascal run (default: 200)
   --no-claude-code-settings Skip updating ~/.claude/settings.json
   --no-restart              Do not restart Claude Desktop after installation
   -h, --help                Show this help
@@ -94,6 +94,8 @@ const envEntries = [
   ["PASCAL_API_KEY", apiKey],
   ["PASCAL_MAX_CREDITS", maxCredits],
   ["PASCAL_MAX_DURATION_SEC", maxDuration],
+  ["PASCAL_ENABLE_ASSET_OVERFLOW", "1"],
+  ["PASCAL_MAX_CONTEXT_CHARS", "2800000"],
 ];
 if (workspaceId) envEntries.push(["PASCAL_WORKSPACE_ID", workspaceId]);
 if (projectId) envEntries.push(["PASCAL_PROJECT_ID", projectId]);

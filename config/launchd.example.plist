@@ -24,7 +24,13 @@
     <key>PASCAL_PROJECT_ID</key>
     <string>project_YOUR_PROJECT_ID</string>
     <key>PASCAL_MAX_CREDITS</key>
-    <string>30</string>
+    <string>200</string>
+    <key>PASCAL_MAX_DURATION_SEC</key>
+    <string>600</string>
+    <key>PASCAL_ENABLE_ASSET_OVERFLOW</key>
+    <string>1</string>
+    <key>PASCAL_MAX_CONTEXT_CHARS</key>
+    <string>2800000</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
