@@ -192,6 +192,24 @@ const profile = {
       maxEffort: "max",
     },
     {
+      name: "claude-opus-5-6-architect-pro",
+      labelOverride: "Architect Pro / Opus 5.6 (Pascal Responses)",
+      anthropicFamilyTier: "opus",
+      isFamilyDefault: false,
+      supports1m: true,
+      prefer1m: true,
+      maxEffort: "max",
+    },
+    {
+      name: "claude-opus-5-6-architect-high",
+      labelOverride: "Architect High (Pascal Responses)",
+      anthropicFamilyTier: "opus",
+      isFamilyDefault: false,
+      supports1m: true,
+      prefer1m: true,
+      maxEffort: "max",
+    },
+    {
       name: "claude-sonnet-5-6",
       labelOverride: "Claude Sonnet 5.6 (Pascal)",
       anthropicFamilyTier: "sonnet",
@@ -240,7 +258,14 @@ if (fs.existsSync(settingsPath)) {
   } catch {}
 }
 cfg.modelSettings = cfg.modelSettings || {};
-for (const m of ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5"]) {
+for (const m of [
+  "claude-opus-5-6",
+  "claude-opus-5-6-architect-pro",
+  "claude-opus-5-6-architect-high",
+  "claude-sonnet-5-6",
+  "claude-fable-5-2",
+  "claude-haiku-5-5",
+]) {
   cfg.modelSettings[m] = { ...(cfg.modelSettings[m] || {}), autoCompactWindow: 1000000 };
 }
 cfg.env = {

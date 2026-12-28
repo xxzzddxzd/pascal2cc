@@ -63,7 +63,9 @@ node server.mjs
 
 安装完成并重启 Claude Desktop 后，在模型选择器中直接选择：
 
-- `Claude Opus 5.6 (Pascal)`（`claude-opus-5-6`）
+- `Claude Opus 5.6 (Pascal)`（`claude-opus-5-6`，走 Automations + 项目文件 1M 上下文）
+- `Architect Pro / Opus 5.6 (Pascal Responses)`（`claude-opus-5-6-architect-pro`，走 `/api/v1/responses` + `previous_response_id`）
+- `Architect High (Pascal Responses)`（`claude-opus-5-6-architect-high`，走 `/api/v1/responses` + `previous_response_id`）
 - `Claude Sonnet 5.6 (Pascal)`（`claude-sonnet-5-6`）
 - `Claude Fable 5.2 (Pascal)`（`claude-fable-5-2`）
 - `Claude Sonnet 5.6 Fast (Pascal)`（`claude-haiku-5-5` → `claude-sonnet-5-6` low effort）
@@ -104,6 +106,7 @@ curl -N -X POST http://127.0.0.1:18765/v1/messages \
 | `PASCAL_WORKSPACE_ID` | 自动探测 | 工作区 ID（`personal:...` / `organization:...`） |
 | `PASCAL_PROJECT_ID` | 自动探测 | 绑定的 Pascal 项目 ID |
 | `PASCAL_MAX_CREDITS` | `300` | 单次运行最大积分上限 |
+| `PASCAL_ARCHITECT_PRO_MAX_CREDITS` | 空（不设上限） | `architect-pro` 专用单次积分上限（留空以避免最坏情况预检直接返回 `incomplete`） |
 | `PASCAL_MAX_DURATION_SEC` | `600` | 单次运行超时时间（秒） |
 | `PASCAL_MAX_SLOTS` | `5` | 单个模型/档位的 Saved Automation 槽位数（每槽 60 次/小时，满额自动轮换） |
 | `PASCAL_ENABLE_ASSET_OVERFLOW` | `1` | 超过 32 KB 时自动通过临时项目文件传递完整上下文（支持最高 ~1M tokens；设为 `0` 仅走 32 KB 内联） |

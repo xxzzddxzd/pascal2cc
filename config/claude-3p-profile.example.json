@@ -19,6 +19,24 @@
       "maxEffort": "max"
     },
     {
+      "name": "claude-opus-5-6-architect-pro",
+      "labelOverride": "Architect Pro / Opus 5.6 (Pascal Responses)",
+      "anthropicFamilyTier": "opus",
+      "isFamilyDefault": false,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    },
+    {
+      "name": "claude-opus-5-6-architect-high",
+      "labelOverride": "Architect High (Pascal Responses)",
+      "anthropicFamilyTier": "opus",
+      "isFamilyDefault": false,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    },
+    {
       "name": "claude-sonnet-5-6",
       "labelOverride": "Claude Sonnet 5.6 (Pascal)",
       "anthropicFamilyTier": "sonnet",
