@@ -1,0 +1,49 @@
+{
+  "inferenceProvider": "gateway",
+  "inferenceCredentialKind": "static",
+  "inferenceGatewayBaseUrl": "http://127.0.0.1:18765",
+  "inferenceGatewayApiKey": "sk_live_YOUR_PASCAL_API_KEY",
+  "inferenceGatewayAuthScheme": "bearer",
+  "inferenceStreamIdleTimeoutSec": 900,
+  "modelDiscoveryEnabled": false,
+  "modelPrefer1mContext": true,
+  "deploymentMode": "3p",
+  "inferenceModels": [
+    {
+      "name": "claude-opus-5-6",
+      "labelOverride": "Claude Opus 5.6 (Pascal)",
+      "anthropicFamilyTier": "opus",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    },
+    {
+      "name": "claude-sonnet-5-6",
+      "labelOverride": "Claude Sonnet 5.6 (Pascal)",
+      "anthropicFamilyTier": "sonnet",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    },
+    {
+      "name": "claude-fable-5-2",
+      "labelOverride": "Claude Fable 5.2 (Pascal)",
+      "anthropicFamilyTier": "fable",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    },
+    {
+      "name": "claude-haiku-5-5",
+      "labelOverride": "Claude Sonnet 5.6 Fast (Pascal)",
+      "anthropicFamilyTier": "haiku",
+      "isFamilyDefault": true,
+      "supports1m": true,
+      "prefer1m": true,
+      "maxEffort": "max"
+    }
+  ]
+}

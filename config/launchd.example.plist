@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>local.claude-pascal-bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/node</string>
+    <string>/Users/YOUR_USERNAME/Library/Application Support/Claude-3p/pascal-bridge/server.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BRIDGE_HOST</key>
+    <string>127.0.0.1</string>
+    <key>BRIDGE_PORT</key>
+    <string>18765</string>
+    <key>PASCAL_API_ORIGIN</key>
+    <string>https://editor.pascal.app</string>
+    <key>PASCAL_API_KEY</key>
+    <string>sk_live_YOUR_PASCAL_API_KEY</string>
+    <key>PASCAL_WORKSPACE_ID</key>
+    <string>personal:YOUR_USER_ID</string>
+    <key>PASCAL_PROJECT_ID</key>
+    <string>project_YOUR_PROJECT_ID</string>
+    <key>PASCAL_MAX_CREDITS</key>
+    <string>30</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Application Support/Claude-3p/pascal-bridge/bridge.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOUR_USERNAME/Library/Application Support/Claude-3p/pascal-bridge/bridge.log</string>
+</dict>
+</plist>
