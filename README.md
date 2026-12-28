@@ -27,7 +27,7 @@ chmod +x install.sh uninstall.sh
   --workspace-id "personal:YOUR_USER_ID" \
   --project-id "project_YOUR_PROJECT_ID" \
   --port 18765 \
-  --max-credits 200
+  --max-credits 300
 ```
 
 - 未传 `--workspace-id` / `--project-id` 时，服务会自动读取账号下第一个项目及对应工作区。
@@ -42,7 +42,7 @@ export PASCAL_API_KEY="sk_live_YOUR_PASCAL_API_KEY"
 # export PASCAL_WORKSPACE_ID="personal:YOUR_USER_ID"
 # export PASCAL_PROJECT_ID="project_YOUR_PROJECT_ID"
 # export BRIDGE_PORT="18765"
-# export PASCAL_MAX_CREDITS="200"
+# export PASCAL_MAX_CREDITS="300"
 # export PASCAL_ENABLE_ASSET_OVERFLOW="1"
 # export PASCAL_MAX_CONTEXT_CHARS="2800000"
 
@@ -103,11 +103,12 @@ curl -N -X POST http://127.0.0.1:18765/v1/messages \
 | `PASCAL_API_KEY` | 空（可由请求头传入） | 默认 Pascal API Key |
 | `PASCAL_WORKSPACE_ID` | 自动探测 | 工作区 ID（`personal:...` / `organization:...`） |
 | `PASCAL_PROJECT_ID` | 自动探测 | 绑定的 Pascal 项目 ID |
-| `PASCAL_MAX_CREDITS` | `200` | 单次运行最大积分上限 |
+| `PASCAL_MAX_CREDITS` | `300` | 单次运行最大积分上限 |
 | `PASCAL_MAX_DURATION_SEC` | `600` | 单次运行超时时间（秒） |
 | `PASCAL_MAX_SLOTS` | `5` | 单个模型/档位的 Saved Automation 槽位数（每槽 60 次/小时，满额自动轮换） |
 | `PASCAL_ENABLE_ASSET_OVERFLOW` | `1` | 超过 32 KB 时自动通过临时项目文件传递完整上下文（支持最高 ~1M tokens；设为 `0` 仅走 32 KB 内联） |
 | `PASCAL_MAX_CONTEXT_CHARS` | `2800000` | 项目文件模式最大上下文字符数（约 900K–1M tokens） |
+| `PASCAL_FULL_RECENT_TOOL_TURNS` | `3` | 项目文件模式下原样无截断保留的最近工具返回轮数（更早轮次保留完整对话、折叠旧文件正文） |
 | `INTERCEPT_AUTO_MODE_CLASSIFIER` | `1` | 本地放行 Claude Code Auto Mode 分类器请求（设为 `0` 关闭） |
 
 ### 4. 常用维护命令

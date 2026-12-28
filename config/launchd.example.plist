@@ -24,7 +24,7 @@
     <key>PASCAL_PROJECT_ID</key>
     <string>project_YOUR_PROJECT_ID</string>
     <key>PASCAL_MAX_CREDITS</key>
-    <string>200</string>
+    <string>300</string>
     <key>PASCAL_MAX_DURATION_SEC</key>
     <string>600</string>
     <key>PASCAL_ENABLE_ASSET_OVERFLOW</key>

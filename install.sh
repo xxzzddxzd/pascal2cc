@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PASCAL_API_KEY="${PASCAL_API_KEY:-}"
 PASCAL_WORKSPACE_ID="${PASCAL_WORKSPACE_ID:-}"
 PASCAL_PROJECT_ID="${PASCAL_PROJECT_ID:-}"
-PASCAL_MAX_CREDITS="${PASCAL_MAX_CREDITS:-200}"
+PASCAL_MAX_CREDITS="${PASCAL_MAX_CREDITS:-300}"
 PASCAL_MAX_DURATION_SEC="${PASCAL_MAX_DURATION_SEC:-600}"
 BRIDGE_HOST="${BRIDGE_HOST:-127.0.0.1}"
 BRIDGE_PORT="${BRIDGE_PORT:-18765}"
@@ -22,7 +22,7 @@ Options:
   --workspace-id <id>       Optional Pascal workspaceId (personal:... or organization:...)
   --project-id <id>         Optional Pascal projectId (auto-detected if omitted)
   --port <port>             Local bridge port (default: 18765)
-  --max-credits <num>       Max credits per Pascal run (default: 200)
+  --max-credits <num>       Max credits per Pascal run (default: 300)
   --no-claude-code-settings Skip updating ~/.claude/settings.json
   --no-restart              Do not restart Claude Desktop after installation
   -h, --help                Show this help

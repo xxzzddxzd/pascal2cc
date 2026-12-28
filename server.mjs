@@ -25,12 +25,13 @@ const PASCAL_V1_BASE = `${PASCAL_API_ORIGIN}/api/v1`;
 const DEFAULT_API_KEY = process.env.PASCAL_API_KEY || "";
 const DEFAULT_PROJECT_ID = process.env.PASCAL_PROJECT_ID || "";
 const DEFAULT_WORKSPACE_ID = process.env.PASCAL_WORKSPACE_ID || "";
-const DEFAULT_MAX_CREDITS = Math.max(1, Number(process.env.PASCAL_MAX_CREDITS || "200"));
+const DEFAULT_MAX_CREDITS = Math.max(1, Number(process.env.PASCAL_MAX_CREDITS || "300"));
 const DEFAULT_MAX_DURATION_SEC = Math.max(60, Number(process.env.PASCAL_MAX_DURATION_SEC || "600"));
 const MAX_AUTOMATION_SLOTS = Math.max(1, Number(process.env.PASCAL_MAX_SLOTS || "5"));
 const INTERCEPT_AUTO_MODE_CLASSIFIER = process.env.INTERCEPT_AUTO_MODE_CLASSIFIER !== "0";
 const ENABLE_ASSET_OVERFLOW = process.env.PASCAL_ENABLE_ASSET_OVERFLOW !== "0";
 const MAX_CONTEXT_CHARS = Math.max(32000, Number(process.env.PASCAL_MAX_CONTEXT_CHARS || "2800000"));
+const FULL_RECENT_TOOL_TURNS = Math.max(1, Number(process.env.PASCAL_FULL_RECENT_TOOL_TURNS || "3"));
 const ASSET_CHUNK_CHARS = 64000;
 const POLL_INTERVAL_MS = 700;
 
@@ -801,7 +802,7 @@ function buildTrustedInstructions(body) {
   }
 
   const transportRule = ENABLE_ASSET_OVERFLOW
-    ? "- FULL-CONTEXT ASSET OVERFLOW (UP TO 1M TOKENS): When `event.data.contextAsset` is present, the COMPLETE untruncated conversation and all tool outputs are stored in that project asset. You MUST FIRST call `read_project_asset` IN PARALLEL for ALL offsets listed in `event.data.contextAsset.offsets` (in ONE parallel tool-call round, using `assetId = event.data.contextAsset.id`; if the last chunk returns a non-null `nextOffset`, read it too). Do NOT call any other Pascal tools or modify the 3D scene. After reading the full payload, output ONLY the single JSON decision object below."
+    ? "- FULL-CONTEXT ASSET OVERFLOW (UP TO 1M TOKENS): When `event.data.contextAsset` is present, the conversation timeline and full untruncated recent tool outputs are stored in that project asset. You MUST FIRST call `read_project_asset` IN PARALLEL for ALL offsets listed in `event.data.contextAsset.offsets` (in ONE parallel tool-call round, using `assetId = event.data.contextAsset.id`; if there are more than 8 offsets, read the LAST 8 offsets first so you always have the newest turns, then earlier offsets if needed; if the final chunk returns a non-null `nextOffset`, read it too). Do NOT call any other Pascal tools or modify the 3D scene. After reading, output ONLY the single JSON decision object below."
     : "- TRANSPORT BUDGET: Each turn's event payload has a hard 32 KB cap (~25 KB usable for the newest turn's combined tool results; line numbers in Read results are formatted as `N|code`). Read 1–2 files per turn or chunk large files (>300 lines) with `Read(file_path, offset, limit=250)` and keep Bash stdout concise.";
 
   return [
@@ -990,7 +991,7 @@ function looksLikePascalSceneRefusal(text) {
     /\b(?:architectural|3d|building)\s+scene\b/i.test(t) ||
     /\bplease use a coding assistant\b/i.test(t) ||
     /\b(?:can['’]t|cannot|unable to)\s+(?:perform|do|complete|execute|handle)\s+(?:it|this|that)\s+here\b/i.test(t) ||
-    /无法在此环境|无法在这里(?:运行|执行|修改|访问|创建|读取|编辑)|无法读取你的工作区|没有\s*Bash.*本地工具/i.test(t) ||
+    /无法在此环境|无法在这里(?:运行|执行|修改|访问|创建|读取|编辑)|无法访问或运行本地|无法访问.*本地.*工具|无法读取你的工作区|没有\s*Bash.*本地工具/i.test(t) ||
     /\b(?:can['’]t|cannot|don['’]t have access to)\s+(?:create|access|run|edit|modify|inspect|read|write)\b[\s\S]{0,80}\b(?:branch|repo|repository|local|file|files|command|commands|shell|workspace|directory)\b/i.test(
       t,
     )
@@ -1271,12 +1272,32 @@ function buildFullContextBundle(body, hasTools, extraTaskHint = "") {
     }
   }
 
-  // Render ALL turns untruncated (preserving full Read/Bash/Write history up to MAX_CONTEXT_CHARS ~ 1M tokens)
+  // Build smart full-context dialogue:
+  // - EVERY user text message and EVERY assistant message/note across the entire session is kept intact
+  //   (so Claude remembers all 50-100+ turns of progress and decisions without amnesia).
+  // - The newest `FULL_RECENT_TOOL_TURNS` (default 3) tool_result turns are kept 100% UNTRUNCATED
+  //   (even multi-100KB parallel file reads!).
+  // - Older already-processed tool_result turns (4+ tool turns ago) and older assistant Write/Edit
+  //   code payloads are compacted to crisp digests so a 70-turn session stays ~80-250 KB (2-4 chunks,
+  //   read in ONE single parallel round) instead of ballooning to 1.3 MB / 20 chunks and hitting
+  //   maxCredits mid-read!
+  const toolTurnIndices = [];
+  for (let i = 0; i < chatMsgs.length; i++) {
+    if (messageHasToolResult(chatMsgs[i])) toolTurnIndices.push(i);
+  }
+  const fullToolTurnSet = new Set(toolTurnIndices.slice(-FULL_RECENT_TOOL_TURNS));
+
   const fullMsgs = [];
   for (let i = 0; i < chatMsgs.length; i++) {
-    const formatted = formatDialogueMessage(chatMsgs[i], hasTools, {
-      compactOldAssistant: false,
-      toolResultBudgetBytes: null,
+    const m = chatMsgs[i];
+    const isToolTurn = messageHasToolResult(m);
+    const isRecentToolTurn = fullToolTurnSet.has(i);
+    const isOlderAssistant = m?.role === "assistant" && i < chatMsgs.length - 2;
+    const formatted = formatDialogueMessage(m, hasTools, {
+      compactOldAssistant: isOlderAssistant,
+      toolResultBudgetBytes: isToolTurn && !isRecentToolTurn ? 400 : null,
+      digestOnly: isToolTurn && !isRecentToolTurn,
+      isOlderTurn: isToolTurn && !isRecentToolTurn,
       toolMetaMap,
     });
     if (formatted.content) {
@@ -1312,8 +1333,10 @@ function buildFullContextBundle(body, hasTools, extraTaskHint = "") {
     return { needsOverflow: false, inlineEvent };
   }
 
-  // Serialize full conversation up to MAX_CONTEXT_CHARS (~2.8M chars ≈ 900K-1M tokens), keeping
-  // newest turns intact + preserving initial user goal if total ever exceeds 1M window.
+  // Serialize conversation up to MAX_CONTEXT_CHARS, keeping newest turns intact + preserving
+  // initial user goal if total ever exceeds window. Also put a brief LATEST TURN SUMMARY header
+  // right at offset=0 so even if a massive asset spans many chunks, the model immediately knows
+  // the current goal and latest turns.
   const sections = [];
   let usedChars = 0;
   const header = wsContext ? `=== WORKSPACE CONTEXT ===\n${wsContext}\n\n` : "";
