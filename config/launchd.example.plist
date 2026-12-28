@@ -31,6 +31,8 @@
     <string>1</string>
     <key>PASCAL_MAX_CONTEXT_CHARS</key>
     <string>2800000</string>
+    <key>PASCAL_AUTO_PROJECT_PER_WORKSPACE</key>
+    <string>1</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

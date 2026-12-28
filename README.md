@@ -104,7 +104,9 @@ curl -N -X POST http://127.0.0.1:18765/v1/messages \
 | `PASCAL_API_ORIGIN` | `https://editor.pascal.app` | Pascal 服务地址 |
 | `PASCAL_API_KEY` | 空（可由请求头传入） | 默认 Pascal API Key |
 | `PASCAL_WORKSPACE_ID` | 自动探测 | 工作区 ID（`personal:...` / `organization:...`） |
-| `PASCAL_PROJECT_ID` | 自动探测 | 绑定的 Pascal 项目 ID |
+| `PASCAL_PROJECT_ID` | 自动探测 | 无工作区时的默认回退 Pascal 项目 ID |
+| `PASCAL_AUTO_PROJECT_PER_WORKSPACE` | `1` | 根据 Claude Code 当前工作区目录自动查找/创建对应私有 Pascal 项目（如 `cc:项目名`），隔离不同项目的会话与并发锁（设为 `0` 统一使用默认项目） |
+| `PASCAL_AUTO_PROJECT_PREFIX` | `cc:` | 自动创建的 Pascal 项目名称前缀 |
 | `PASCAL_MAX_CREDITS` | `300` | 单次运行最大积分上限 |
 | `PASCAL_ARCHITECT_PRO_MAX_CREDITS` | 空（不设上限） | `architect-pro` 专用单次积分上限（留空以避免最坏情况预检直接返回 `incomplete`） |
 | `PASCAL_MAX_DURATION_SEC` | `600` | 单次运行超时时间（秒） |

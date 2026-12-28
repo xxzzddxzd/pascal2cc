@@ -32,6 +32,8 @@ const INTERCEPT_AUTO_MODE_CLASSIFIER = process.env.INTERCEPT_AUTO_MODE_CLASSIFIE
 const ENABLE_ASSET_OVERFLOW = process.env.PASCAL_ENABLE_ASSET_OVERFLOW !== "0";
 const MAX_CONTEXT_CHARS = Math.max(32000, Number(process.env.PASCAL_MAX_CONTEXT_CHARS || "2800000"));
 const FULL_RECENT_TOOL_TURNS = Math.max(1, Number(process.env.PASCAL_FULL_RECENT_TOOL_TURNS || "3"));
+const AUTO_PROJECT_PER_WORKSPACE = process.env.PASCAL_AUTO_PROJECT_PER_WORKSPACE !== "0";
+const AUTO_PROJECT_PREFIX = (process.env.PASCAL_AUTO_PROJECT_PREFIX || "cc:").trim();
 const ASSET_CHUNK_CHARS = 64000;
 const POLL_INTERVAL_MS = 700;
 
@@ -44,6 +46,10 @@ const automationCache = new Map();
 const activeSlotMap = new Map();
 // key: `${apiKeyHash}|${projectId}|${modelId}|${sessionFp}` -> { lastResponseId, lastMsgCount, prefixHash }
 const responsesThreadCache = new Map();
+// key: `${apiKeyHash}|${workspacePath}` -> { projectId, projectName, workspaceId }
+const workspaceProjectCache = new Map();
+// key: `${apiKeyHash}|${projectName}` -> Promise<{ projectId, workspaceId, projectName }>
+const workspaceProjectInFlight = new Map();
 // Active Pascal runs/responses for clean server-side cancellation on client disconnect or bridge shutdown
 const inFlightTasks = new Set();
 
@@ -220,18 +226,87 @@ function extractApiKey(req) {
   return DEFAULT_API_KEY;
 }
 
-async function resolveProjectAndWorkspace(req, apiKey) {
-  const hdrProject = typeof req.headers["x-pascal-project"] === "string" ? req.headers["x-pascal-project"].trim() : "";
-  const hdrWorkspace = typeof req.headers["x-pascal-workspace"] === "string" ? req.headers["x-pascal-workspace"].trim() : "";
+function extractWorkspaceProjectInfo(body) {
+  if (!body || typeof body !== "object") return null;
+  const parts = [];
+  if (body.system) parts.push(extractSystemText(body.system));
+  if (Array.isArray(body.messages)) {
+    for (const m of body.messages) {
+      if (m?.role === "system") {
+        const t = extractTextFromContent(m.content);
+        if (t) parts.push(t);
+      }
+    }
+  }
+  const combined = parts.join("\n");
+  if (!combined) return null;
 
-  let projectId = hdrProject || cachedProjectId;
-  let workspaceId = hdrWorkspace || cachedWorkspaceId;
+  let rawPath = "";
+  for (const line of combined.split("\n")) {
+    const trimmed = line.trim().replace(/^[-*]\s+/, "").trim();
+    const match = trimmed.match(
+      /^(?:Primary working directory|Working directory|Current working directory)\s*:\s*(.+)$/i,
+    );
+    if (match && match[1]) {
+      rawPath = match[1].trim();
+      break;
+    }
+  }
+  if (!rawPath) return null;
 
-  if (projectId && workspaceId) {
-    return { projectId, workspaceId };
+  // Strip surrounding quotes/backticks and trailing slashes
+  let cleaned = rawPath
+    .replace(/^['"`]+|['"`]+$/g, "")
+    .trim()
+    .replace(/[\\/]+$/, "");
+  if (!cleaned || cleaned === "." || cleaned === ".." || cleaned === "~" || cleaned === "$HOME") {
+    return null;
   }
 
-  const resp = await fetch(`${PASCAL_API_ORIGIN}/api/scenes`, {
+  // Ignore generic root, tmp, or bare user home directories
+  const lower = cleaned.toLowerCase();
+  if (
+    lower === "/" ||
+    lower === "/tmp" ||
+    lower === "/private/tmp" ||
+    lower === "/var/tmp" ||
+    /^\/(?:users|home|applications|etc|usr|var|opt)$/.test(lower) ||
+    /^\/(?:users|home)\/[^/]+$/.test(lower) ||
+    /^[a-z]:(?:\\users\\[^\\]+)?$/i.test(cleaned)
+  ) {
+    return null;
+  }
+
+  // Derive readable project slug (give git/claude worktrees their own repo-worktree slug)
+  let rawSlug = "";
+  const wtMatch = cleaned.match(/(?:^|[\\/])([^\\/]+)[\\/]\.(?:claude[\\/])?worktrees[\\/]([^\\/]+)$/);
+  if (wtMatch) {
+    rawSlug = `${wtMatch[1]}-${wtMatch[2]}`;
+  } else {
+    const segments = cleaned.split(/[\\/]/).filter(Boolean);
+    rawSlug = segments[segments.length - 1] || "";
+  }
+
+  const slug = rawSlug
+    .replace(/[\x00-\x1f\x7f/\\]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 120);
+  if (!slug) return null;
+
+  const projectName = `${AUTO_PROJECT_PREFIX}${slug}`.slice(0, 180);
+  return { workspacePath: cleaned, slug, projectName };
+}
+
+function extractWorkspaceIdFromScene(scene) {
+  if (!scene || typeof scene !== "object") return "";
+  if (scene.organizationId) return `organization:${scene.organizationId}`;
+  if (scene.ownerId) return `personal:${scene.ownerId}`;
+  return "";
+}
+
+async function listPascalScenes(apiKey) {
+  const resp = await fetch(`${PASCAL_API_ORIGIN}/api/scenes?limit=500`, {
     method: "GET",
     headers: { Authorization: `Bearer ${apiKey}` },
   });
@@ -239,23 +314,278 @@ async function resolveProjectAndWorkspace(req, apiKey) {
     throw new Error(`Failed to resolve Pascal scenes (HTTP ${resp.status})`);
   }
   const data = await resp.json();
-  const first = data?.scenes?.[0];
+  return Array.isArray(data?.scenes) ? data.scenes : [];
+}
+
+function parseMcpRpcPayload(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {}
+  let lastJson = null;
+  for (const line of trimmed.split("\n")) {
+    const clean = line.replace(/\r$/, "");
+    if (clean.startsWith("data:")) {
+      const d = clean.slice(5).trim();
+      if (!d || d === "[DONE]") continue;
+      try {
+        lastJson = JSON.parse(d);
+      } catch {}
+    }
+  }
+  return lastJson;
+}
+
+async function createPascalProject(apiKey, projectName) {
+  const mcpUrl = `${PASCAL_API_ORIGIN}/api/mcp`;
+  const baseHeaders = {
+    Authorization: `Bearer ${apiKey}`,
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
+
+  // 1. Initialize short-lived HTTP RPC session
+  const initResp = await fetch(mcpUrl, {
+    method: "POST",
+    headers: baseHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "pascal2cc", version: "1.0" },
+      },
+    }),
+  });
+  if (!initResp.ok) {
+    const t = await initResp.text().catch(() => "");
+    throw new Error(`Pascal project creation init failed (HTTP ${initResp.status}): ${t.slice(0, 200)}`);
+  }
+  const sessionId = initResp.headers.get("mcp-session-id") || "";
+  await initResp.text().catch(() => "");
+
+  const sessionHeaders = {
+    ...baseHeaders,
+    ...(sessionId ? { "Mcp-Session-Id": sessionId } : {}),
+  };
+
+  // 2. Send initialized notification (best-effort)
+  await fetch(mcpUrl, {
+    method: "POST",
+    headers: sessionHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+      params: {},
+    }),
+  })
+    .then((r) => r.text().catch(() => ""))
+    .catch(() => {});
+
+  // 3. Call create_project
+  const callResp = await fetch(mcpUrl, {
+    method: "POST",
+    headers: sessionHeaders,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "create_project",
+        arguments: {
+          name: projectName,
+          isPrivate: true,
+        },
+      },
+    }),
+  });
+  const callText = await callResp.text().catch(() => "");
+  if (!callResp.ok) {
+    throw new Error(`Pascal create_project failed (HTTP ${callResp.status}): ${callText.slice(0, 250)}`);
+  }
+
+  const rpc = parseMcpRpcPayload(callText);
+  if (rpc?.error) {
+    throw new Error(`Pascal create_project RPC error: ${rpc.error.message || JSON.stringify(rpc.error)}`);
+  }
+  if (rpc?.result?.isError) {
+    const msg = rpc.result?.content?.[0]?.text || JSON.stringify(rpc.result);
+    throw new Error(`Pascal create_project returned error: ${String(msg).slice(0, 250)}`);
+  }
+
+  // Extract created project ID from structuredContent or content text
+  let projectId =
+    rpc?.result?.structuredContent?.id ||
+    rpc?.result?.structuredContent?.projectId ||
+    "";
+  if (!projectId && Array.isArray(rpc?.result?.content)) {
+    for (const part of rpc.result.content) {
+      if (typeof part?.text !== "string") continue;
+      try {
+        const parsed = JSON.parse(part.text);
+        const found = parsed?.id || parsed?.projectId || parsed?.project?.id || "";
+        if (found) {
+          projectId = found;
+          break;
+        }
+      } catch {}
+      const m = part.text.match(/\b(project_[A-Za-z0-9]+)\b/);
+      if (m) {
+        projectId = m[1];
+        break;
+      }
+    }
+  }
+  return projectId;
+}
+
+function evictProjectFromWorkspaceCache(projectId) {
+  if (!projectId) return;
+  for (const [k, v] of workspaceProjectCache.entries()) {
+    if (v?.projectId === projectId) {
+      workspaceProjectCache.delete(k);
+    }
+  }
+}
+
+async function resolveProjectAndWorkspace(req, apiKey, body = null) {
+  const hdrProject = typeof req.headers["x-pascal-project"] === "string" ? req.headers["x-pascal-project"].trim() : "";
+  const hdrWorkspace = typeof req.headers["x-pascal-workspace"] === "string" ? req.headers["x-pascal-workspace"].trim() : "";
+
+  let workspaceId = hdrWorkspace || cachedWorkspaceId;
+
+  // 1. Explicit X-Pascal-Project header always takes top precedence
+  if (hdrProject) {
+    if (!workspaceId) {
+      const scenes = await listPascalScenes(apiKey);
+      const matched = scenes.find((s) => (s.id || s.projectId) === hdrProject) || scenes[0];
+      workspaceId = extractWorkspaceIdFromScene(matched);
+      if (workspaceId) cachedWorkspaceId = workspaceId;
+    }
+    if (!workspaceId) {
+      throw new Error("Could not resolve Pascal workspaceId; pass X-Pascal-Workspace or create a project first.");
+    }
+    return { projectId: hdrProject, workspaceId, projectName: null };
+  }
+
+  // 2. Automatic per-CC-workspace Pascal project lookup/creation
+  if (AUTO_PROJECT_PER_WORKSPACE && body) {
+    const wsInfo = extractWorkspaceProjectInfo(body);
+    if (wsInfo) {
+      const apiKeyHash = sha256(apiKey);
+      const wsCacheKey = `${apiKeyHash}|${wsInfo.workspacePath}`;
+      const cached = workspaceProjectCache.get(wsCacheKey);
+      if (cached?.projectId && (workspaceId || cached.workspaceId)) {
+        return {
+          projectId: cached.projectId,
+          workspaceId: workspaceId || cached.workspaceId,
+          projectName: cached.projectName,
+        };
+      }
+
+      const inFlightKey = `${apiKeyHash}|${wsInfo.projectName}`;
+      let pending = workspaceProjectInFlight.get(inFlightKey);
+      if (!pending) {
+        pending = (async () => {
+          const scenes = await listPascalScenes(apiKey);
+          if (!cachedProjectId && scenes[0]) {
+            cachedProjectId = scenes[0].id || scenes[0].projectId || "";
+          }
+          let resolvedWs = workspaceId || extractWorkspaceIdFromScene(scenes[0]);
+          if (resolvedWs && !cachedWorkspaceId) cachedWorkspaceId = resolvedWs;
+
+          const existing = scenes.find(
+            (s) => typeof s?.name === "string" && s.name.trim() === wsInfo.projectName,
+          );
+          if (existing) {
+            const pid = existing.id || existing.projectId || "";
+            const ws = resolvedWs || extractWorkspaceIdFromScene(existing);
+            if (ws && !cachedWorkspaceId) cachedWorkspaceId = ws;
+            if (pid) {
+              log("info", "Matched existing Pascal project for CC workspace", {
+                projectName: wsInfo.projectName,
+                projectId: pid,
+              });
+              const entry = { projectId: pid, projectName: wsInfo.projectName, workspaceId: ws };
+              workspaceProjectCache.set(wsCacheKey, entry);
+              return entry;
+            }
+          }
+
+          try {
+            let newProjectId = await createPascalProject(apiKey, wsInfo.projectName);
+            if (!newProjectId || !resolvedWs) {
+              const refreshed = await listPascalScenes(apiKey);
+              const created = refreshed.find(
+                (s) =>
+                  (newProjectId && (s.id || s.projectId) === newProjectId) ||
+                  (typeof s?.name === "string" && s.name.trim() === wsInfo.projectName),
+              );
+              if (!newProjectId && created) newProjectId = created.id || created.projectId || "";
+              if (!resolvedWs) resolvedWs = extractWorkspaceIdFromScene(created || refreshed[0]);
+              if (resolvedWs && !cachedWorkspaceId) cachedWorkspaceId = resolvedWs;
+            }
+            if (newProjectId) {
+              log("info", "Auto-created Pascal project for CC workspace", {
+                projectName: wsInfo.projectName,
+                projectId: newProjectId,
+              });
+              const entry = {
+                projectId: newProjectId,
+                projectName: wsInfo.projectName,
+                workspaceId: resolvedWs,
+              };
+              workspaceProjectCache.set(wsCacheKey, entry);
+              return entry;
+            }
+          } catch (createErr) {
+            log("warn", "Auto-creating Pascal project for CC workspace failed; falling back to default project", {
+              projectName: wsInfo.projectName,
+              error: createErr.message,
+            });
+          }
+          return null;
+        })().finally(() => {
+          workspaceProjectInFlight.delete(inFlightKey);
+        });
+        workspaceProjectInFlight.set(inFlightKey, pending);
+      }
+
+      const resolved = await pending;
+      if (resolved?.projectId && (workspaceId || resolved.workspaceId)) {
+        workspaceProjectCache.set(wsCacheKey, resolved);
+        return {
+          projectId: resolved.projectId,
+          workspaceId: workspaceId || resolved.workspaceId,
+          projectName: resolved.projectName,
+        };
+      }
+    }
+  }
+
+  // 3. Default project fallback (for non-workspace chats or connectivity probes)
+  let projectId = cachedProjectId;
+  if (projectId && workspaceId) {
+    return { projectId, workspaceId, projectName: null };
+  }
+
+  const scenes = await listPascalScenes(apiKey);
+  const first = scenes[0];
   if (!projectId) {
     projectId = first?.id || first?.projectId || "";
     if (projectId) cachedProjectId = projectId;
   }
   if (!workspaceId) {
-    if (first?.organizationId) {
-      workspaceId = `organization:${first.organizationId}`;
-    } else if (first?.ownerId) {
-      workspaceId = `personal:${first.ownerId}`;
-    }
+    workspaceId = extractWorkspaceIdFromScene(first);
     if (workspaceId) cachedWorkspaceId = workspaceId;
   }
   if (!projectId || !workspaceId) {
     throw new Error("Could not resolve Pascal projectId/workspaceId; create a project at https://editor.pascal.app first.");
   }
-  return { projectId, workspaceId };
+  return { projectId, workspaceId, projectName: null };
 }
 
 function readJsonBody(req) {
@@ -1805,9 +2135,9 @@ async function handleVerifyProbe(req, res, body, apiKey) {
 }
 
 async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, target) {
-  let projectId, workspaceId;
+  let projectId, workspaceId, projectName;
   try {
-    ({ projectId, workspaceId } = await resolveProjectAndWorkspace(req, apiKey));
+    ({ projectId, workspaceId, projectName } = await resolveProjectAndWorkspace(req, apiKey, body));
   } catch (err) {
     return sendAnthropicError(res, 400, "invalid_request_error", err.message);
   }
@@ -1827,6 +2157,7 @@ async function handleAutomationModelRun(req, res, body, apiKey, requestedModel, 
     effort: eff,
     kind,
     projectId,
+    ...(projectName ? { projectName } : {}),
     stream: isStream,
     tools: allowedToolNames.size,
   });
@@ -2378,9 +2709,9 @@ function buildResponsesInputSlice(chatMsgs, startIdx, hasTools, toolMetaMap, lat
 }
 
 async function handleArchitectResponses(req, res, body, apiKey, requestedModel, target) {
-  let projectId;
+  let projectId, projectName;
   try {
-    ({ projectId } = await resolveProjectAndWorkspace(req, apiKey));
+    ({ projectId, projectName } = await resolveProjectAndWorkspace(req, apiKey, body));
   } catch (err) {
     return sendAnthropicError(res, 400, "invalid_request_error", err.message);
   }
@@ -2450,6 +2781,7 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
     requestedModel,
     pascalModel: target.modelId,
     projectId,
+    ...(projectName ? { projectName } : {}),
     stream: isStream,
     tools: allowedToolNames.size,
     totalMsgs: chatMsgs.length,
@@ -2596,6 +2928,9 @@ async function handleArchitectResponses(req, res, body, apiKey, requestedModel, 
           });
           await sleep(2500, controller.signal);
           continue;
+        }
+        if (upstream.status === 404 && code === "project_not_found") {
+          evictProjectFromWorkspaceCache(projectId);
         }
         const e = new Error(
           `[Pascal ${code || upstream.status}] ${errJson?.error?.message || errText.slice(0, 400)}`,
@@ -3036,12 +3371,23 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
 
   if (req.method === "GET" && path === "/health") {
+    const mapped = [];
+    const seen = new Set();
+    for (const v of workspaceProjectCache.values()) {
+      if (v?.projectId && !seen.has(v.projectId)) {
+        seen.add(v.projectId);
+        mapped.push({ projectName: v.projectName, projectId: v.projectId });
+      }
+    }
     return sendJson(res, 200, {
       ok: true,
       mode: "pascal-saved-automation-bridge",
       origin: PASCAL_API_ORIGIN,
       workspaceId: cachedWorkspaceId || null,
       projectId: cachedProjectId || null,
+      autoProjectPerWorkspace: AUTO_PROJECT_PER_WORKSPACE,
+      autoProjectPrefix: AUTO_PROJECT_PREFIX,
+      workspaceProjects: mapped,
       maxSlots: MAX_AUTOMATION_SLOTS,
       maxCredits: DEFAULT_MAX_CREDITS,
       maxDurationSec: DEFAULT_MAX_DURATION_SEC,
